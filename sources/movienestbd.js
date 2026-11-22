@@ -16,7 +16,7 @@ var UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, li
 var BASE = 'https://movienestbd.best';
 var SITE = 'movienestbd';
 
-var VERSION = '1.0.2';
+var VERSION = '1.8.3';
 var LIST_TIMEOUT_MS = 12000;
 var DETAIL_TIMEOUT_MS = 12000;
 var PLAYER_TIMEOUT_MS = 15000;
@@ -392,8 +392,7 @@ var PLAY_HEADERS = { 'User-Agent': UA };
 var API_HEADERS = {
   'User-Agent': UA,
   'Accept': 'application/json, text/plain, */*',
-  'Content-Type': 'application/json',
-  'Accept-Encoding': 'identity'
+  'Content-Type': 'application/json'
 };
 
 // The xcloud stream host sits behind a Cloudflare rule that only lets HTTP/2
@@ -431,7 +430,11 @@ function _streamHtml(url) {
     .catch(function () { return _proxyStreamHtml(url); });
 }
 
-function _postEncode(worker, driveId) {
+// The encode worker answers with
+//   { status: "success", video: { "1080p": url, "720p": url, "360p": url } }
+// and each url is a direct MP4 file (video/mp4), not a playlist. Older builds
+// of the endpoint returned a single hls/url field, so both shapes are read.
+function _encodeSources(worker, driveId) {
   return fetch(worker + '/api/encode', {
     method: 'POST',
     headers: API_HEADERS,
@@ -442,15 +445,69 @@ function _postEncode(worker, driveId) {
     var j = null;
     try { j = JSON.parse(String(r.body || '')); } catch (e) { return null; }
     if (!j) return null;
-    if (j.hls) return j.hls;
-    if (j.url) return j.url;
-    if (j.data && j.data.hls) return j.data.hls;
-    if (j.data && j.data.url) return j.data.url;
-    return null;
+
+    var out = [], q;
+    if (j.video && typeof j.video === 'object') {
+      for (q in j.video) {
+        if (Object.prototype.hasOwnProperty.call(j.video, q) && j.video[q]) {
+          out.push({ url: String(j.video[q]), quality: _qualityLabel(q) });
+        }
+      }
+      if (out.length) {
+        out.sort(function (a, b) { return _qualityRank(b.quality) - _qualityRank(a.quality); });
+        return out;
+      }
+    }
+
+    var single = j.hls || j.url || (j.data && (j.data.hls || j.data.url));
+    return single ? [{ url: String(single), quality: null }] : null;
   }).catch(function () { return null; });
 }
 
-function _hlsFromPage(page) {
+function _qualityLabel(q) {
+  var s = _trim(String(q || '')).toUpperCase();
+  return s || null;
+}
+
+function _header(r, name) {
+  var h = r && r.headers;
+  if (!h) return '';
+  if (typeof h.get === 'function') return String(h.get(name) || '');
+  return String(h[name] || h[name.toLowerCase()] || h[name.toUpperCase()] || '');
+}
+
+// Probe a media url without pulling the whole file: HEAD first, then a 1 KB
+// range read. Returns 'hls', 'mp4' or null.
+function _probe(url) {
+  return fetch(url, { method: 'HEAD', headers: PLAY_HEADERS, timeoutMs: 9000 })
+    .then(function (r) {
+      if (r && r.ok) {
+        var ct = _header(r, 'content-type');
+        if (/mpegurl/i.test(ct)) return 'hls';
+        if (/^video\//i.test(ct) || /octet-stream/i.test(ct)) return 'mp4';
+      }
+      return _probeRange(url);
+    })
+    .catch(function () { return _probeRange(url); });
+}
+
+function _probeRange(url) {
+  var h = { 'User-Agent': UA, 'Range': 'bytes=0-1023' };
+  return fetch(url, { headers: h, timeoutMs: 9000 })
+    .then(function (r) {
+      if (!r || !r.ok) return null;
+      var body = String(r.body || '');
+      if (body.indexOf('#EXTM3U') >= 0) return 'hls';
+      if (body.indexOf('ftyp') >= 0 || body.indexOf('moov') >= 0) return 'mp4';
+      var ct = _header(r, 'content-type');
+      if (/mpegurl/i.test(ct)) return 'hls';
+      if (/^video\//i.test(ct)) return 'mp4';
+      return null;
+    })
+    .catch(function () { return null; });
+}
+
+function _sourcesFromPage(page) {
   var html = _unescapeSlashes(String(page || ''));
   var direct = RE_HLS_URL.exec(html);
   var photos = RE_PHOTOS_HLS.exec(html);
@@ -472,27 +529,15 @@ function _hlsFromPage(page) {
     return _firstPlayable(workers.slice(0, 3), drive[1]);
   };
 
-  if (!directUrl) return viaWorkers();
-  return _verifyHls(directUrl).then(function (ok) {
-    return ok ? ok : viaWorkers();
+  if (!directUrl || directUrl === 'null') return viaWorkers();
+  return _probe(directUrl).then(function (container) {
+    if (container) return [{ url: directUrl, quality: null, container: container }];
+    return viaWorkers();
   });
 }
 
-// A worker can answer `status: success` and still serve a master manifest that
-// 403s upstream (the worker pool rotates, and not every one has a working copy).
-// So the answer is only accepted once the manifest itself loads.
-function _verifyHls(url) {
-  return fetch(url, { headers: PLAY_HEADERS, timeoutMs: 9000 })
-    .then(function (r) {
-      if (!r || !r.ok) return null;
-      var body = String(r.body || '');
-      return body.indexOf('#EXTM3U') >= 0 ? url : null;
-    })
-    .catch(function () { return null; });
-}
-
-// Like the site: race the workers, but settle on the first manifest that really
-// plays. Resolves null only when every candidate has failed.
+// Like the site: race the workers, but settle on the first answer whose top
+// quality really loads. Resolves null only when every candidate has failed.
 function _firstPlayable(workers, driveId) {
   return new Promise(function (resolve) {
     var pending = workers.length, done = false;
@@ -503,8 +548,16 @@ function _firstPlayable(workers, driveId) {
       resolve(value);
     }
     workers.forEach(function (worker) {
-      _postEncode(worker, driveId)
-        .then(function (hls) { return hls ? _verifyHls(hls) : null; })
+      _encodeSources(worker, driveId)
+        .then(function (list) {
+          if (!list || !list.length) return null;
+          return _probe(list[0].url).then(function (container) {
+            if (!container) return null;
+            return list.map(function (s) {
+              return { url: s.url, quality: s.quality, container: container };
+            });
+          });
+        })
         .then(function (ok) { if (ok) finish(ok); })
         .catch(function () {})
         .then(function () {
@@ -518,7 +571,7 @@ function _firstPlayable(workers, driveId) {
 function _streamPage(streamUrl) {
   return _streamHtml(streamUrl).then(function (page) {
     if (!page) return null;
-    return _hlsFromPage(page);
+    return _sourcesFromPage(page);
   });
 }
 
@@ -532,8 +585,8 @@ function _resolveMediaId(mediaId) {
         if (im) {
           var streamUrl = _absolute(im[1]);
           if (streamUrl) {
-            return _streamPage(streamUrl).then(function (hls) {
-              if (hls) return hls;
+            return _streamPage(streamUrl).then(function (list) {
+              if (list && list.length) return list;
               return _embedFallback(mediaId);
             });
           }
@@ -541,7 +594,7 @@ function _resolveMediaId(mediaId) {
       }
       return _embedFallback(mediaId);
     })
-    .catch(function () { return null; });
+    .catch(function () { return _embedFallback(mediaId); });
 }
 
 function _embedFallback(mediaId) {
@@ -556,15 +609,14 @@ function _embedFallback(mediaId) {
   }).catch(function () { return null; });
 }
 
-function _source(url, quality, label) {
+function _source(url, quality, label, container) {
   return {
     url: url,
     quality: quality || null,
-    label: label || quality || 'HLS',
-    // The workers return a master playlist with no .m3u8 suffix, so the
-    // extension cannot be sniffed from the URL. Saying "hls" up front is what
-    // makes the player build an HLS source instead of a raw file.
-    container: 'hls',
+    label: label || quality || 'Video',
+    // The worker answers with direct MP4 files, so the container is stated up
+    // front instead of being guessed from the (suffix-less) url.
+    container: container || 'mp4',
     headers: PLAY_HEADERS,
     kind: 'raw',
     audioLang: null,
@@ -582,19 +634,29 @@ function getVideoSources(url, fast) {
     var mediaId = _trim(bits[0]);
     var quality = _trim(bits[1] || '');
     if (!/^[a-zA-Z0-9]{24}$/.test(mediaId)) return Promise.resolve(null);
-    return _resolveMediaId(mediaId).then(function (hls) {
-      if (!hls) return null;
-      var label = quality ? quality + ' \u00b7 HLS' : 'HLS';
-      return _source(hls, quality || null, label);
+    return _resolveMediaId(mediaId).then(function (list) {
+      if (!list || !list.length) return null;
+      return list.map(function (s) {
+        var q = s.quality || quality || null;
+        var label = q ? q + ' \u00b7 ' + String(s.container).toUpperCase()
+                      : String(s.container).toUpperCase();
+        return _source(s.url, q, label, s.container);
+      });
     });
   });
 
-  return Promise.all(tasks).then(function (list) {
-    var out = [], seen = {};
-    for (var i = 0; i < list.length; i++) {
-      if (!list[i] || seen[list[i].url]) continue;
-      seen[list[i].url] = true;
-      out.push(list[i]);
+  return Promise.all(tasks).then(function (lists) {
+    var out = [], seen = {}, i, j, l, key;
+    for (i = 0; i < lists.length; i++) {
+      l = lists[i];
+      if (!l) continue;
+      for (j = 0; j < l.length; j++) {
+        if (!l[j]) continue;
+        key = l[j].quality ? 'q:' + l[j].quality : 'u:' + l[j].url;
+        if (seen[key]) continue;
+        seen[key] = true;
+        out.push(l[j]);
+      }
     }
     return out;
   }).catch(function () { return []; });
