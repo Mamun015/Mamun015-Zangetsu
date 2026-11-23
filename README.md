@@ -32,6 +32,7 @@ https://raw.githubusercontent.com/Mamun015/Mamun015-Zangetsu/main/index.json
 | **(BDIX) Dflix Movies** | `dflix_movies` | Dflix-এর English/Bangla/Hindi/Tamil/Animation/Others সিনেমা |
 | **(BDIX) Dflix Series** | `dflix_series` | Dflix-এর Foreign/Bangla/Hindi/South/Dubbed/Animation সিরিজ |
 | **(BDIX) ICC Ftp** | `iccftp` | ICC Ftp-এর মুভি ও সিজনভিত্তিক সিরিজ |
+| **Movienestbd** | `movienestbd` | movienestbd-এর Foreign/Bangla/Hindi/South/Dubbed/Animation সিরিজ |
 
 ডিটেইল পেজে টাইটেলের আসল পোস্টার, গল্প, রেটিং, কাস্ট আর ট্র্যাকিং আইডি TMDB থেকে
 আসে (DhakaFlix-এ, টাইটল আর বছর মিলিয়ে দেখা হয়; না মিললে সার্ভারের নিজস্ব পোস্টারই থাকে)।
