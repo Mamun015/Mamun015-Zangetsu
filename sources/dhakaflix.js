@@ -409,9 +409,18 @@ function _yearOfName(name) {
 // Can a phone actually decode this? HEVC 10-bit is the one that reliably
 // fails on budget Android, and the app has no software-decode fallback for a
 // remote stream (its fallback only covers local files).
+//
+// The release name is not trustworthy. The 1080p HEVC files added in 2023-2026
+// are encoded Main10 while the name says only "HEVC"; reading the MKV header
+// (Tracks -> CodecPrivate hvcC) of eight of them returned profile_idc 2 every
+// time. So an HEVC file counts as decodable only when its name says 8-bit.
+// Everything else is treated like a 10-bit release: no quality hint (the app
+// does not auto-pick it) and put behind any H.264 release of the same title.
 function _isTenBitHevc(name) {
   var n = String(name).toLowerCase();
-  return (/10[ _-]?bit/.test(n)) && (/x265|h[._]?265|hevc/.test(n));
+  if (!/x265|h[._]?265|hevc/.test(n)) return false;
+  if (/10[ _-]?bit/.test(n)) return true;
+  return !/8[ _-]?bit/.test(n);
 }
 
 function _isPlayable(name) {
@@ -676,7 +685,7 @@ function getInfo() {
   return {
     name: names[KIND], lang: 'en', baseUrl: 'http://172.16.50.4/',
     logo: 'https://raw.githubusercontent.com/Mamun015/Mamun015-Zangetsu/main/logo.png',
-    type: KIND === 'anime' ? 'anime' : 'movie', version: '1.7.0'
+    type: KIND === 'anime' ? 'anime' : 'movie', version: '1.7.1'
   };
 }
 
@@ -1460,6 +1469,7 @@ function _labelFor(name) {
   else if (/x265|h[._]?265|hevc/.test(n)) bits.push('HEVC');
   if (/10[ _-]?bit/.test(n)) bits.push('10-bit');
   else if (/8[ _-]?bit/.test(n)) bits.push('8-bit');
+  else if (/x265|h[._]?265|hevc/.test(n)) bits.push('10-bit?');
   return bits.join(' \u00b7 ');
 }
 
