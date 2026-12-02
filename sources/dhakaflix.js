@@ -690,7 +690,7 @@ function getInfo() {
   return {
     name: names[KIND], lang: 'en', baseUrl: 'http://172.16.50.4/',
     logo: 'https://raw.githubusercontent.com/Mamun015/Mamun015-Zangetsu/main/logo.png',
-    type: KIND === 'anime' ? 'anime' : 'movie', version: '1.7.3'
+    type: KIND === 'anime' ? 'anime' : 'movie', version: '1.7.4'
   };
 }
 
@@ -1395,34 +1395,27 @@ function getVideoSources(episodeUrl, fast) {
       return inSeason ? _alternativeEpisodeFiles(u) : _alternativeFiles(parent, _segName(parent));
     };
     // The twin folder's copy of this same episode, when the season shipped
-    // once per audio release. Bounded like the rest: a slow server must never
-    // turn "play" into a spinner.
-    var twins = _withTimeout(_siblingEpisodeFiles(u), fast ? 1500 : 8000, []);
-    // A file the phone cannot decode (10-bit HEVC) is worth waiting for: the
-    // other release of the same title is the difference between a picture and
-    // a black screen.
-    if (!playable) {
-      var altPromise = altFiles();
-      if (fast) {
-        return Promise.all([_withTimeout(altPromise, 1200, []), twins]).then(function (r) {
-          return _sourcesFromFiles(own.concat(r[1]).concat(r[0]));
-        });
-      }
-      return Promise.all([altPromise, twins]).then(function (r) {
-        return _sourcesFromFiles(own.concat(r[1]).concat(r[0]));
-      });
-    }
-    // A fast answer skips the hunt for a BETTER release (a 720p file when a
-    // 1080p one exists elsewhere) — that is a nicety, not a fix.
+    // once per audio release. Two cached folder listings at most, and capped:
+    // a slow server must never turn "play" into a spinner.
+    var twins = _withTimeout(_siblingEpisodeFiles(u), fast ? 800 : 8000, []);
+    // Playback resolves this episode inside a fixed budget (match + episodes +
+    // sources), so the fast path never runs the tree-wide hunt for another
+    // release: that search alone is seconds and it was what pushed playback
+    // over the app's limit. The sources sheet (fast=false) still gets them.
     if (fast) {
       return twins.then(function (tw) { return _sourcesFromFiles(own.concat(tw)); });
     }
-    if (_quality(name) !== '1080p') {
-      return Promise.all([altFiles(), twins]).then(function (r) {
-        return _sourcesFromFiles(own.concat(r[1]).concat(r[0]));
-      });
+    // A file the phone cannot decode (10-bit HEVC) is worth waiting for: the
+    // other release of the same title is the difference between a picture and
+    // a black screen. A 720p file is worth the wait too when a 1080p H.264
+    // release of the same title exists elsewhere.
+    var wantAlt = !playable || _quality(name) !== '1080p';
+    if (!wantAlt) {
+      return twins.then(function (tw) { return _sourcesFromFiles(own.concat(tw)); });
     }
-    return twins.then(function (tw) { return _sourcesFromFiles(own.concat(tw)); });
+    return Promise.all([_withTimeout(altFiles(), 12000, []), twins]).then(function (r) {
+      return _sourcesFromFiles(own.concat(r[1]).concat(r[0]));
+    });
   }
   return _list(u).then(function (children) {
     var vids = _videos(children);
@@ -1548,7 +1541,17 @@ function _audioTag(text) {
 // season's: "Season 1" is a name a hundred shows use, and hunting alternatives
 // by it pulled in episodes of other shows entirely. The results are filtered
 // to the same episode number so the sheet only ever offers this episode.
+var _altEpCache = {};
+
 function _alternativeEpisodeFiles(fileUrl) {
+  var key = String(fileUrl);
+  if (_altEpCache[key]) return _altEpCache[key];
+  var promise = _alternativeEpisodeFilesUncached(key).catch(function () { return []; });
+  _altEpCache[key] = promise;
+  return promise;
+}
+
+function _alternativeEpisodeFilesUncached(fileUrl) {
   var u = String(fileUrl);
   var parent = u.replace(/\/[^\/]*$/, '');
   var show = parent.replace(/\/[^\/]*$/, '');
