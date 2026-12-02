@@ -690,7 +690,7 @@ function getInfo() {
   return {
     name: names[KIND], lang: 'en', baseUrl: 'http://172.16.50.4/',
     logo: 'https://raw.githubusercontent.com/Mamun015/Mamun015-Zangetsu/main/logo.png',
-    type: KIND === 'anime' ? 'anime' : 'movie', version: '1.7.4'
+    type: KIND === 'anime' ? 'anime' : 'movie', version: '1.7.5'
   };
 }
 
@@ -1080,7 +1080,17 @@ function _searchScopes(scopes, pattern, qKey, canStopEarly) {
   });
 }
 
+// Playback timing shows up in the app log: one line per stage, so a "took too
+// long" can be pinned to the request that caused it instead of guessed at.
 function search(query, page, opts) {
+  var t0 = Date.now();
+  return _searchImpl(query, page, opts).then(function (r) {
+    if (typeof console !== 'undefined') console.log('[dfx] search ' + (Date.now() - t0) + 'ms n=' + (r ? r.length : 0));
+    return r;
+  });
+}
+
+function _searchImpl(query, page, opts) {
   var q = _trim(String(query || ''));
   if (!q) return Promise.resolve([]);
   var key = q.toLowerCase();
@@ -1157,9 +1167,25 @@ function _isSeasonName(name) {
 //   group folder (year / letter range) -> child folders as episode cards
 //   title folder with video files      -> those files as episodes
 //   title folder with season folders   -> the files inside those seasons
+// Playback asks for the same title twice within seconds (the resolve, then the
+// sources sheet). The listings behind a detail are already cached, but the JS
+// work of numbering a thousand episodes is not — on a phone that is enough to
+// push a resolve over its budget. Remember the finished payload per URL.
+var _detailCache = {};
+
 function getDetail(url, opts) {
-  return _detailFor(url, true);
+  var key = String(url).replace(/\/+$/, '');
+  var hit = _detailCache[key];
+  if (hit && (Date.now() - hit.at) < DETAIL_TTL_MS) return Promise.resolve(hit.value);
+  var t0 = Date.now();
+  return _detailFor(url, true).then(function (d) {
+    if (d && d.episodes && d.episodes.length) _detailCache[key] = { at: Date.now(), value: d };
+    if (typeof console !== 'undefined') console.log('[dfx] detail ' + (Date.now() - t0) + 'ms eps=' + (d && d.episodes ? d.episodes.length : 0));
+    return d;
+  });
 }
+
+var DETAIL_TTL_MS = 300000;
 
 function _detailFor(url, withMeta) {
   var u = String(url);
@@ -1371,6 +1397,14 @@ function getEpisodes(url, opts) {
 // card reached straight from a group listing). nginx serves these statically
 // with Range support, so seeking works without any proxy.
 function getVideoSources(episodeUrl, fast) {
+  var t0 = Date.now();
+  return _sourcesImpl(episodeUrl, fast).then(function (v) {
+    if (typeof console !== 'undefined') console.log('[dfx] sources ' + (Date.now() - t0) + 'ms n=' + (v ? v.length : 0) + (fast ? ' fast' : ''));
+    return v;
+  });
+}
+
+function _sourcesImpl(episodeUrl, fast) {
   var u = String(episodeUrl);
   // The app asks for a fast answer while it resolves playback (the Auto
   // Resolve probe has five seconds for match + episodes + sources) and for the
@@ -1394,17 +1428,17 @@ function getVideoSources(episodeUrl, fast) {
     var altFiles = function () {
       return inSeason ? _alternativeEpisodeFiles(u) : _alternativeFiles(parent, _segName(parent));
     };
+    // Playback (fast) answers with the file it was handed and NOTHING else —
+    // no listing, no search, no twin lookup. The app gives one resolve a short
+    // budget that covers match + episode list + sources together, and every
+    // extra request was coming straight out of it. The sources sheet and
+    // downloads (fast=false) still get the twin audio release and the better
+    // quality elsewhere.
+    if (fast) return Promise.resolve(_sourcesFromFiles(own));
     // The twin folder's copy of this same episode, when the season shipped
     // once per audio release. Two cached folder listings at most, and capped:
-    // a slow server must never turn "play" into a spinner.
-    var twins = _withTimeout(_siblingEpisodeFiles(u), fast ? 800 : 8000, []);
-    // Playback resolves this episode inside a fixed budget (match + episodes +
-    // sources), so the fast path never runs the tree-wide hunt for another
-    // release: that search alone is seconds and it was what pushed playback
-    // over the app's limit. The sources sheet (fast=false) still gets them.
-    if (fast) {
-      return twins.then(function (tw) { return _sourcesFromFiles(own.concat(tw)); });
-    }
+    // a slow server must never turn a sheet into a spinner.
+    var twins = _withTimeout(_siblingEpisodeFiles(u), 8000, []);
     // A file the phone cannot decode (10-bit HEVC) is worth waiting for: the
     // other release of the same title is the difference between a picture and
     // a black screen. A 720p file is worth the wait too when a 1080p H.264
@@ -1427,15 +1461,11 @@ function getVideoSources(episodeUrl, fast) {
       if (best1080) return _sourcesFromFiles(vids);
       var anyPlayable = false;
       for (var q = 0; q < vids.length; q++) if (_isPlayable(vids[q].name)) { anyPlayable = true; break; }
-      // Nothing here plays: the other release of this title is worth the wait.
+      // Nothing here plays: the other release of this title is worth the wait —
+      // but not on the playback path, which gets no extra lookups at all.
       if (!anyPlayable) {
-        var altPromise2 = _alternativeFiles(u, _segName(u));
-        if (fast) {
-          return _withTimeout(altPromise2, 1200, []).then(function (alt) {
-            return _sourcesFromFiles(alt.concat(vids));
-          });
-        }
-        return altPromise2.then(function (alt) {
+        if (fast) return _sourcesFromFiles(vids);
+        return _alternativeFiles(u, _segName(u)).then(function (alt) {
           return _sourcesFromFiles(alt.concat(vids));
         });
       }
