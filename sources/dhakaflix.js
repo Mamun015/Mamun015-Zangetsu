@@ -690,7 +690,7 @@ function getInfo() {
   return {
     name: names[KIND], lang: 'en', baseUrl: 'http://172.16.50.4/',
     logo: 'https://raw.githubusercontent.com/Mamun015/Mamun015-Zangetsu/main/logo.png',
-    type: KIND === 'anime' ? 'anime' : 'movie', version: '1.7.2'
+    type: KIND === 'anime' ? 'anime' : 'movie', version: '1.7.3'
   };
 }
 
@@ -1207,15 +1207,24 @@ function _detailFor(url, withMeta) {
           return got;
         }).catch(function () { return got; });
       }).then(function (groups) {
-        // Flatten in rank order; a file that two folders both list once.
-        var eps = [], seen = {};
+        // Flatten in rank order and keep one card per episode. A season often
+        // ships twice — the Hindi release and the Spanish release each in
+        // their own folder, same "Season 1" — which used to double the whole
+        // list. The better-scoring file keeps the card (1080p H.264 over a
+        // 10-bit HEVC one); the other stays reachable as a source at playback
+        // time, see _siblingEpisodeFiles.
+        var eps = [], seen = {}, byKey = {};
         for (var g = 0; g < groups.length; g++) {
           var arr = groups[g] || [];
           for (var q2 = 0; q2 < arr.length; q2++) {
             var e2 = arr[q2];
             if (seen[e2.url]) continue;
             seen[e2.url] = 1;
-            eps.push(e2);
+            var key = _episodeKey(e2);
+            if (key == null) { eps.push(e2); continue; }
+            var at = byKey[key];
+            if (at == null) { byKey[key] = eps.length; eps.push(e2); continue; }
+            if (_scoreFile(e2._name) > _scoreFile(eps[at]._name)) eps[at] = e2;
           }
         }
         return _detail(u, title, rawTitle, poster, _numbered(eps, title), withMeta);
@@ -1250,14 +1259,27 @@ function _pushFile(eps, file, seasonFolder, rank) {
   var ep = _epFromFile(file, eps.length + 1);
   ep._season = _seasonNumber(file.name) || (seasonFolder ? _seasonNumber(seasonFolder.name) : null);
   ep._sk = rank;
+  ep._fk = seasonFolder ? _titleKey(seasonFolder.name) : '';
   eps.push(ep);
 }
 
 function _epFromFile(e, n) {
   return {
     id: e.url, title: _epTitle(e.name), number: n, url: e.url,
-    _n: _episodeNumber(e.name), _size: e.size || 0, _season: null, _sk: null
+    _n: _episodeNumber(e.name), _size: e.size || 0, _season: null, _sk: null,
+    _fk: '', _name: e.name
   };
+}
+
+// One card per (season, episode). Two folders can hold the same season (a
+// Hindi release and a Spanish one), and the episode numbers inside just match.
+// "Part 1"/"Part 2" and CD1/CD2 are different parts of one episode number, so
+// they keep a card each. Unnumbered files get no key: nothing to compare.
+function _episodeKey(e) {
+  if (!e || e._n == null) return null;
+  var season = e._season != null ? 's' + e._season : 'k' + (e._fk || 'r' + (e._sk == null ? 0 : e._sk));
+  var m = String(e._name || '').match(/(?:part|pt|cd|disc)[\s._-]*(\d{1,2})/i);
+  return season + 'e' + e._n + (m ? 'p' + m[1] : '');
 }
 
 function _numbered(eps, showTitle) {
@@ -1366,29 +1388,41 @@ function getVideoSources(episodeUrl, fast) {
     // a waste when a 1080p H.264 release of the same title exists elsewhere
     // on the server. Look for it either way.
     var playable = _isPlayable(name);
+    // A file that sits inside a season folder is resolved against the SHOW,
+    // not against the folder named "Season 1".
+    var inSeason = _seasonNumber(_segName(parent)) != null && _isSeasonName(_segName(parent));
+    var altFiles = function () {
+      return inSeason ? _alternativeEpisodeFiles(u) : _alternativeFiles(parent, _segName(parent));
+    };
+    // The twin folder's copy of this same episode, when the season shipped
+    // once per audio release. Bounded like the rest: a slow server must never
+    // turn "play" into a spinner.
+    var twins = _withTimeout(_siblingEpisodeFiles(u), fast ? 1500 : 8000, []);
     // A file the phone cannot decode (10-bit HEVC) is worth waiting for: the
     // other release of the same title is the difference between a picture and
     // a black screen.
     if (!playable) {
-      var altPromise = _alternativeFiles(parent, _segName(parent));
+      var altPromise = altFiles();
       if (fast) {
-        return _withTimeout(altPromise, 1200, []).then(function (alt) {
-          return _sourcesFromFiles(alt.concat(own));
+        return Promise.all([_withTimeout(altPromise, 1200, []), twins]).then(function (r) {
+          return _sourcesFromFiles(own.concat(r[1]).concat(r[0]));
         });
       }
-      return altPromise.then(function (alt) {
-        return _sourcesFromFiles(alt.concat(own));
+      return Promise.all([altPromise, twins]).then(function (r) {
+        return _sourcesFromFiles(own.concat(r[1]).concat(r[0]));
       });
     }
     // A fast answer skips the hunt for a BETTER release (a 720p file when a
     // 1080p one exists elsewhere) — that is a nicety, not a fix.
-    if (fast) return Promise.resolve(_sourcesFromFiles(own));
+    if (fast) {
+      return twins.then(function (tw) { return _sourcesFromFiles(own.concat(tw)); });
+    }
     if (_quality(name) !== '1080p') {
-      return _alternativeFiles(parent, _segName(parent)).then(function (alt) {
-        return _sourcesFromFiles(alt.concat(own));
+      return Promise.all([altFiles(), twins]).then(function (r) {
+        return _sourcesFromFiles(own.concat(r[1]).concat(r[0]));
       });
     }
-    return Promise.resolve(_sourcesFromFiles(own));
+    return twins.then(function (tw) { return _sourcesFromFiles(own.concat(tw)); });
   }
   return _list(u).then(function (children) {
     var vids = _videos(children);
@@ -1454,6 +1488,116 @@ function getVideoSources(episodeUrl, fast) {
 // quality hint, so the app (which sorts by quality) does not start on it —
 // the label still names the resolution, so it stays one tap away in the
 // Sources sheet for anyone whose device can play it.
+// The same season is often published twice, one folder per audio release
+// ("Season 1 [Hindi 5.1]" + "Season 1 [Spanish 2.0]"). The episode list shows
+// one card per episode (see _episodeKey); the twin file is added here instead,
+// so the card that is tapped still offers the other audio track.
+function _siblingEpisodeFiles(fileUrl) {
+  var u = String(fileUrl);
+  var parent = u.replace(/\/[^\/]*$/, '');
+  var grand = parent.replace(/\/[^\/]*$/, '');
+  var seasonNum = _seasonNumber(_segName(parent));
+  var epNum = _episodeNumber(_segName(u));
+  if (!seasonNum || epNum == null || grand === parent) return Promise.resolve([]);
+  return _list(grand).then(function (kids) {
+    var twin = [];
+    for (var i = 0; i < kids.length; i++) {
+      var kid = kids[i];
+      if (!kid.folder || !_isSeasonName(kid.name)) continue;
+      if (kid.url.replace(/\/$/, '') === parent) continue;
+      if (_seasonNumber(kid.name) !== seasonNum) continue;
+      twin.push(kid);
+    }
+    return _mapLimit(twin.slice(0, 3), 3, function (t) {
+      return _list(t.url).then(function (inner) {
+        var out = [], v = _videos(inner);
+        for (var k = 0; k < v.length; k++) {
+          if (_episodeNumber(v[k].name) !== epNum) continue;
+          out.push({ name: v[k].name, url: v[k].url, size: v[k].size || 0, _twin: true });
+        }
+        return out;
+      }).catch(function () { return []; });
+    }).then(function (gs) {
+      var files = [];
+      for (var g = 0; g < gs.length; g++) {
+        var part = gs[g] || [];
+        for (var j = 0; j < part.length; j++) files.push(part[j]);
+      }
+      return files;
+    });
+  }).catch(function () { return []; });
+}
+
+// Which audio tracks a release names ("Hindi 5.1+English 2.0"). Used to tell a
+// twin source apart from the one already on the card.
+function _audioTag(text) {
+  var s = String(text || '');
+  var words = ['Hindi', 'English', 'Spanish', 'Tamil', 'Telugu', 'Bengali', 'Korean', 'Japanese', 'Malayalam', 'Kannada', 'Marathi', 'Punjabi'];
+  var hits = [];
+  for (var i = 0; i < words.length; i++) {
+    var at = s.search(new RegExp('\\b' + words[i] + '\\b', 'i'));
+    if (at >= 0) hits.push({ at: at, w: words[i] });
+  }
+  hits.sort(function (a, b) { return a.at - b.at; });
+  var out = [];
+  for (var k = 0; k < hits.length && out.length < 2; k++) out.push(hits[k].w);
+  return out.join(' + ');
+}
+
+// Other releases of THIS episode. The folder to search is the show's, not the
+// season's: "Season 1" is a name a hundred shows use, and hunting alternatives
+// by it pulled in episodes of other shows entirely. The results are filtered
+// to the same episode number so the sheet only ever offers this episode.
+function _alternativeEpisodeFiles(fileUrl) {
+  var u = String(fileUrl);
+  var parent = u.replace(/\/[^\/]*$/, '');
+  var show = parent.replace(/\/[^\/]*$/, '');
+  var epNum = _episodeNumber(_segName(u));
+  var seasonNum = _seasonNumber(_segName(parent));
+  if (epNum == null || show === parent) return Promise.resolve([]);
+  return _alternativeFolders(show, _segName(show)).then(function (folders) {
+    return _mapLimit(folders, 3, function (f) {
+      return _list(f.url).then(function (kids) {
+        var out = [], vids = _videos(kids);
+        // The other copy of the show is one flat folder: filter by episode.
+        if (vids.length) {
+          for (var i = 0; i < vids.length; i++) if (_episodeNumber(vids[i].name) === epNum) out.push(vids[i]);
+          return out;
+        }
+        // …or it has seasons of its own: same season number, same episode.
+        var seasons = [];
+        for (var k = 0; k < kids.length; k++) {
+          if (!kids[k].folder || !_isSeasonName(kids[k].name)) continue;
+          if (seasonNum != null && _seasonNumber(kids[k].name) !== seasonNum) continue;
+          seasons.push(kids[k]);
+        }
+        if (!seasons.length) return out;
+        return _mapLimit(seasons.slice(0, 2), 2, function (sf) {
+          return _list(sf.url).then(function (inner) {
+            var v = _videos(inner), got = [];
+            for (var j = 0; j < v.length; j++) if (_episodeNumber(v[j].name) === epNum) got.push(v[j]);
+            return got;
+          }).catch(function () { return []; });
+        }).then(function (gs) {
+          var files = [];
+          for (var g = 0; g < gs.length; g++) {
+            var part = gs[g] || [];
+            for (var q = 0; q < part.length; q++) files.push(part[q]);
+          }
+          return files;
+        });
+      }).catch(function () { return []; });
+    }).then(function (lists) {
+      var files = [];
+      for (var i = 0; i < lists.length; i++) {
+        var part = lists[i] || [];
+        for (var k = 0; k < part.length; k++) files.push(part[k]);
+      }
+      return files;
+    });
+  }).catch(function () { return []; });
+}
+
 function _sourcesFromFiles(files) {
   var playable = [], rest = [], seen = {};
   for (var i = 0; i < files.length; i++) {
@@ -1466,10 +1610,10 @@ function _sourcesFromFiles(files) {
   rest.sort(function (a, b) { return _scoreFile(b.name) - _scoreFile(a.name); });
   var out = [];
   for (var p = 0; p < playable.length && out.length < 4; p++) {
-    out.push(_source(playable[p].url, _quality(playable[p].name), _labelFor(playable[p].name)));
+    out.push(_source(playable[p].url, _quality(playable[p].name), _labelFor(playable[p].name, playable[p])));
   }
-  for (var r = 0; r < rest.length && out.length < 5; r++) {
-    out.push(_source(rest[r].url, null, _labelFor(rest[r].name)));
+  for (var r = 0; r < rest.length && out.length < 6; r++) {
+    out.push(_source(rest[r].url, null, _labelFor(rest[r].name, rest[r])));
   }
   return out;
 }
@@ -1501,7 +1645,7 @@ function _scoreFile(name) {
   return s;
 }
 
-function _labelFor(name) {
+function _labelFor(name, file) {
   var n = String(name).toLowerCase();
   var bits = [];
   var q = _quality(name);
@@ -1513,6 +1657,12 @@ function _labelFor(name) {
   if (/10[ _-]?bit/.test(n)) bits.push('10-bit');
   else if (/8[ _-]?bit/.test(n)) bits.push('8-bit');
   else if (/x265|h[._]?265|hevc/.test(n)) bits.push('10-bit?');
+  // A source added from the twin folder is otherwise labelled exactly like
+  // the one already on the sheet; name the audio so the two can be told apart.
+  if (file && file._twin) {
+    var audio = _audioTag(String(name).replace(/[\[\]()]/g, ' ') + ' ' + _safeDecode(String(file.url || '')));
+    if (audio) bits.push(audio);
+  }
   return bits.join(' \u00b7 ');
 }
 
