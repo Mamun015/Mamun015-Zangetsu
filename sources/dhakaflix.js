@@ -381,7 +381,12 @@ function _quality(name) {
   return m ? m[1] : null;
 }
 
+// Season first, then episode number. Sorting on the episode number alone
+// interleaves two seasons (S2E04 in front of S1E01), which is what a show
+// folder holding several seasons looked like.
 function _sortByEpisode(a, b) {
+  var as = a._sk == null ? 0 : a._sk, bs = b._sk == null ? 0 : b._sk;
+  if (as !== bs) return as - bs;
   var an = a._n == null ? 100000 : a._n, bn = b._n == null ? 100000 : b._n;
   if (an !== bn) return an - bn;
   return a.title < b.title ? -1 : a.title > b.title ? 1 : 0;
@@ -685,7 +690,7 @@ function getInfo() {
   return {
     name: names[KIND], lang: 'en', baseUrl: 'http://172.16.50.4/',
     logo: 'https://raw.githubusercontent.com/Mamun015/Mamun015-Zangetsu/main/logo.png',
-    type: KIND === 'anime' ? 'anime' : 'movie', version: '1.7.1'
+    type: KIND === 'anime' ? 'anime' : 'movie', version: '1.7.2'
   };
 }
 
@@ -1170,8 +1175,20 @@ function _detailFor(url, withMeta) {
 
     // A title folder's children are its seasons ("Season 1", "Complete …").
     if (folders.length && seasons.length >= Math.ceil(folders.length * 0.6)) {
-      var eps = [];
-      return _mapLimit(seasons, 4, function (sf) {
+      // Fixed season order: numbered seasons first (1, 2, 3 …), then
+      // "Complete"/"Specials", then folder order. The listings run four at a
+      // time, so without a rank the list followed whichever folder answered
+      // first and the order changed from one open to the next.
+      var ranked = [];
+      for (var r = 0; r < seasons.length; r++) {
+        ranked.push({ folder: seasons[r], pos: r, num: _seasonNumber(seasons[r].name) });
+      }
+      ranked.sort(function (a, b) {
+        var an = a.num == null ? 1000 : a.num, bn = b.num == null ? 1000 : b.num;
+        return an !== bn ? an - bn : a.pos - b.pos;
+      });
+      return _mapLimit(ranked, 4, function (row) {
+        var sf = row.folder, rank = row.pos, got = [];
         return _list(sf.url).then(function (inner) {
           var files = _videos(inner);
           if (!files.length) {
@@ -1179,15 +1196,28 @@ function _detailFor(url, withMeta) {
             // deeper would make a browse page into a hundred requests.
             var subs = [];
             for (var i = 0; i < inner.length; i++) if (inner[i].folder) subs.push(inner[i]);
-            if (subs.length !== 1) return;
+            if (subs.length !== 1) return got;
             return _list(subs[0].url).then(function (deep) {
               var d = _videos(deep);
-              for (var q = 0; q < d.length; q++) _pushFile(eps, d[q], sf);
-            }).catch(function () {});
+              for (var q = 0; q < d.length; q++) _pushFile(got, d[q], sf, rank);
+              return got;
+            }).catch(function () { return got; });
           }
-          for (var k = 0; k < files.length; k++) _pushFile(eps, files[k], sf);
-        }).catch(function () {});
-      }).then(function () {
+          for (var k = 0; k < files.length; k++) _pushFile(got, files[k], sf, rank);
+          return got;
+        }).catch(function () { return got; });
+      }).then(function (groups) {
+        // Flatten in rank order; a file that two folders both list once.
+        var eps = [], seen = {};
+        for (var g = 0; g < groups.length; g++) {
+          var arr = groups[g] || [];
+          for (var q2 = 0; q2 < arr.length; q2++) {
+            var e2 = arr[q2];
+            if (seen[e2.url]) continue;
+            seen[e2.url] = 1;
+            eps.push(e2);
+          }
+        }
         return _detail(u, title, rawTitle, poster, _numbered(eps, title), withMeta);
       });
     }
@@ -1216,16 +1246,17 @@ function _detailFor(url, withMeta) {
   });
 }
 
-function _pushFile(eps, file, seasonFolder) {
+function _pushFile(eps, file, seasonFolder, rank) {
   var ep = _epFromFile(file, eps.length + 1);
   ep._season = _seasonNumber(file.name) || (seasonFolder ? _seasonNumber(seasonFolder.name) : null);
+  ep._sk = rank;
   eps.push(ep);
 }
 
 function _epFromFile(e, n) {
   return {
     id: e.url, title: _epTitle(e.name), number: n, url: e.url,
-    _n: _episodeNumber(e.name), _size: e.size || 0, _season: null
+    _n: _episodeNumber(e.name), _size: e.size || 0, _season: null, _sk: null
   };
 }
 
@@ -1248,12 +1279,16 @@ function _numbered(eps, showTitle) {
         }
       }
     }
+    // A file named only "S01E01.mkv" leaves nothing after the show name goes.
+    t = t.replace(/[\s\u00b7.\-]+$/, '');
     if (e._season && !/^S\d+/.test(t)) {
       var n = e._n;
-      t = (n != null && n > 0)
-        ? 'S' + e._season + 'E' + (n < 10 ? '0' + n : n) + ' \u00b7 ' + t
-        : 'S' + e._season + ' \u00b7 ' + t;
+      var pad = function (v) { return v < 10 ? '0' + v : String(v); };
+      var code = 'S' + pad(e._season);
+      if (n != null && n > 0) code += 'E' + pad(n);
+      t = t ? code + ' \u00b7 ' + t : code;
     }
+    if (!t) t = e.title || 'Episode ' + (i + 1);
     out.push({ id: e.id, title: t, number: i + 1, url: e.url });
   }
   return out;
@@ -1388,11 +1423,19 @@ function getVideoSources(episodeUrl, fast) {
     // Never fan out over a whole year/list folder: a card that is really a
     // bucket would fire hundreds of requests and look like "won't play".
     if (subs.length > 8) subs = subs.slice(0, 3);
-    // A show's card resolves to its first season only: mixing seasons into
-    // one source list would label unrelated episodes as one stream.
+    // A show's card resolves to its earliest season only: mixing seasons into
+    // one source list would label unrelated episodes as one stream. Earliest,
+    // not first in the listing — folder order is not guaranteed.
     var seasonSubs = [];
     for (var sIdx = 0; sIdx < subs.length; sIdx++) if (_isSeasonName(subs[sIdx].name)) seasonSubs.push(subs[sIdx]);
-    if (seasonSubs.length > 1) subs = [seasonSubs[0]];
+    if (seasonSubs.length > 1) {
+      var firstSeason = seasonSubs[0], firstNum = _seasonNumber(firstSeason.name);
+      for (var s2 = 1; s2 < seasonSubs.length; s2++) {
+        var n2 = _seasonNumber(seasonSubs[s2].name);
+        if (n2 != null && (firstNum == null || n2 < firstNum)) { firstSeason = seasonSubs[s2]; firstNum = n2; }
+      }
+      subs = [firstSeason];
+    }
     var found = [];
     return _mapLimit(subs, 4, function (sf) {
       return _list(sf.url).then(function (inner) {
